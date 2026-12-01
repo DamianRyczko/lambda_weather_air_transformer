@@ -11,3 +11,5 @@ wheels/
 
 package/
 function.zip
+# AWS keys for mise tasks
+.env
