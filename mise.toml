@@ -1,0 +1,43 @@
+# First time:  mise trust && mise install && mise run setup
+# mise provides uv; uv provides Python (.python-version) and the dependencies (uv.lock).
+# Extra flags go to the command, e.g.  mise run local --just_silver
+
+[tools]
+uv = "0.12.5"
+
+# Load AWS keys etc. from .env (git-ignored) into every task; redact = hide the values in mise's output
+[env]
+_.file = { path = ".env", redact = true }
+
+[tasks.setup]
+description = "Install Python and the dependencies"
+run = "uv sync"
+
+[tasks.test]
+description = "Tests on synthetic bronze in a temp folder, no AWS"
+run = "uv run pytest"
+
+[tasks.check]
+description = "Ruff and mypy, without changing files"
+run = ["uv run ruff check src", "uv run mypy src"]
+
+[tasks.local]
+description = "Bronze -> silver -> gold in ../data (the folder the archiver fills with --local-dir)"
+run = "uv run lambda-weather-air-transformer --local-dir ../data"
+
+[tasks.s3]
+description = "Bronze -> silver -> gold on S3, needs AWS access"
+run = "uv run lambda-weather-air-transformer --bucket weather-air-data-885427126159-eu-north-1-an"
+
+# Only ready-made wheels for the Lambda platform: without --only-binary uv compiles DuckDB from source and runs out of memory
+[tasks.zip]
+description = "Build function.zip for AWS Lambda (x86_64, Python 3.14)"
+run = [
+    "rm -rf package function.zip",
+    "uv export --frozen --no-dev --no-emit-project --no-hashes --output-file requirements.txt",
+    "uv pip install --only-binary :all: --python-platform x86_64-manylinux_2_28 --python 3.14 --target package -r requirements.txt",
+    "rm requirements.txt",
+    "mkdir -p package/lambda_weather_air_transformer",
+    "cp src/lambda_weather_air_transformer/*.py package/lambda_weather_air_transformer/",
+    "cd package && zip -qr ../function.zip .",
+]

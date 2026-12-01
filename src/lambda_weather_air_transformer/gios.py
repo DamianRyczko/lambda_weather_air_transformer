@@ -7,35 +7,34 @@ from lambda_weather_air_transformer.config import (
     GIOS_BRONZE_ARCHIVE,
     GIOS_INDEX_SILVER_ALL,
     GIOS_INDEX_SILVER_LIVE,
+    GIOS_INDEX_UNIT,
     GIOS_SILVER_ALL,
     GIOS_SILVER_ARCHIVE,
     GIOS_SILVER_LIVE,
+    write_parquet,
 )
-
 
 WROCLAW_STATIONS = ("DsWrocWybCon", "DsWrocAlWisn", "DsWrocBartni")
 
 logger = logging.getLogger(__name__)
 
-def transform_gios_archive(s3_con: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyRelation:
+def transform_gios_archive(s3_con: duckdb.DuckDBPyConnection, root: str) -> duckdb.DuckDBPyRelation:
     logger.info("Transforming GIOS archive")
     gios = s3_con.sql(f"""
-        WITH vertical AS (
-            SELECT
-                data - INTERVAL 1 HOUR AS measured_at,
-                kod_stacji             AS station_code,
-                wskaznik               AS indicator_code,
-                wartosc                AS value
-            FROM read_csv(
-                '{GIOS_BRONZE_ARCHIVE}',
-                hive_partitioning = true
-            )
-            WHERE station_code IN {WROCLAW_STATIONS}
-        )
-        PIVOT vertical
-        ON indicator_code
-        USING first(value)
-        GROUP BY measured_at, station_code
+        SELECT
+            data - INTERVAL 1 HOUR AS measured_at,
+            kod_stacji             AS station_code,
+            wskaznik               AS parameter,
+            first(wartosc)         AS value,
+            units.unit
+        FROM read_csv(
+            '{root}/{GIOS_BRONZE_ARCHIVE}',
+            hive_partitioning = true
+        ) AS bronze
+        JOIN units ON units.parameter = bronze.wskaznik  -- an indicator without a unit in UNITS is left out
+        WHERE kod_stacji IN {WROCLAW_STATIONS}
+          AND wartosc IS NOT NULL
+        GROUP BY ALL
         ORDER BY measured_at
     """)
     if logger.isEnabledFor(logging.DEBUG):
@@ -44,36 +43,34 @@ def transform_gios_archive(s3_con: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPy
     return gios
 
 
-def transform_gios_live(s3_con: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyRelation:
+def transform_gios_live(s3_con: duckdb.DuckDBPyConnection, root: str) -> duckdb.DuckDBPyRelation:
     logger.info("Transforming GIOS live")
     gios = s3_con.sql(f"""
         WITH archive_end AS (
             SELECT max(measured_at) AS cutoff
-            FROM read_parquet('{GIOS_SILVER_ARCHIVE}')
+            FROM read_parquet('{root}/{GIOS_SILVER_ARCHIVE}')
         ),
-        vertical AS (
+        readings AS (
             SELECT
+                h.fetched_at,
                 timezone('UTC', timezone('Europe/Warsaw', r.date)) AS measured_at,
                 s.station_code,
-                sen.indicator_code,
+                sen.indicator_code AS parameter,
                 r.value
             FROM read_json(
-                '{GIOS_BRONZE}',
+                '{root}/{GIOS_BRONZE}',
                 hive_partitioning = true
             ) AS h,
                 UNNEST(h.stations)   AS t1(s),
                 UNNEST(s.sensors)    AS t2(sen),
                 UNNEST(sen.readings) AS t3(r)
-        ),
-        live_only AS (
-            SELECT *
-            FROM vertical
-            WHERE measured_at > (SELECT cutoff FROM archive_end)
+            WHERE r.value IS NOT NULL
         )
-        PIVOT live_only
-        ON indicator_code
-        USING first(value)
-        GROUP BY measured_at, station_code
+        SELECT measured_at, station_code, parameter, value, unit
+        FROM readings
+        JOIN units USING (parameter)
+        WHERE measured_at > (SELECT cutoff FROM archive_end)
+        QUALIFY row_number() OVER (PARTITION BY station_code, parameter, measured_at ORDER BY fetched_at DESC) = 1  -- newest snapshot wins
         ORDER BY measured_at
     """)
     if logger.isEnabledFor(logging.DEBUG):
@@ -82,7 +79,7 @@ def transform_gios_live(s3_con: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyRel
     return gios
 
 
-def transform_gios_index_live(s3_con: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyRelation:
+def transform_gios_index_live(s3_con: duckdb.DuckDBPyConnection, root: str) -> duckdb.DuckDBPyRelation:
     logger.info("Transforming GIOS air index live")
     gios_index = s3_con.sql(f"""
         WITH stations AS (
@@ -91,35 +88,31 @@ def transform_gios_index_live(s3_con: duckdb.DuckDBPyConnection) -> duckdb.DuckD
                 s.station_code,
                 s.air_indexes AS idx
             FROM read_json(
-                '{GIOS_BRONZE}',
+                '{root}/{GIOS_BRONZE}',
                 hive_partitioning = true
             ) AS h,
                 UNNEST(h.stations) AS t1(s)
         ),
         long AS (
-            SELECT fetched_at, station_code, 'PM10'  AS pollutant, idx.pm_10_index_reading AS value, idx.pm_10_index_reading_date AS source_date FROM stations
+            SELECT fetched_at, station_code, 'PM10'  AS parameter, idx.pm_10_index_reading AS value, idx.pm_10_index_reading_date AS source_date FROM stations
             UNION ALL
-            SELECT fetched_at, station_code, 'PM2.5' AS pollutant, idx.pm_25_index_reading AS value, idx.pm_25_index_reading_date AS source_date FROM stations
+            SELECT fetched_at, station_code, 'PM2.5' AS parameter, idx.pm_25_index_reading AS value, idx.pm_25_index_reading_date AS source_date FROM stations
             UNION ALL
-            SELECT fetched_at, station_code, 'NO2'   AS pollutant, idx.NO2_index_reading   AS value, idx.NO2_index_reading_date   AS source_date FROM stations
+            SELECT fetched_at, station_code, 'NO2'   AS parameter, idx.NO2_index_reading   AS value, idx.NO2_index_reading_date   AS source_date FROM stations
             UNION ALL
-            SELECT fetched_at, station_code, 'O3'    AS pollutant, idx.O3_index_reading    AS value, idx.O3_index_reading_date    AS source_date FROM stations
+            SELECT fetched_at, station_code, 'O3'    AS parameter, idx.O3_index_reading    AS value, idx.O3_index_reading_date    AS source_date FROM stations
             UNION ALL
-            SELECT fetched_at, station_code, 'SO2'   AS pollutant, idx.SO2_index_reading   AS value, idx.SO2_index_reading_date   AS source_date FROM stations
-        ),
-        hourly AS (
-            SELECT
-                timezone('UTC', timezone('Europe/Warsaw', source_date::TIMESTAMP)) AS measured_at,
-                concat('gios_index_', replace(station_code, 'DsWroc', ''), '_', pollutant) AS index_name,
-                value
-            FROM long
-            WHERE source_date IS NOT NULL
-            QUALIFY row_number() OVER (PARTITION BY station_code, pollutant, source_date ORDER BY fetched_at DESC) = 1
+            SELECT fetched_at, station_code, 'SO2'   AS parameter, idx.SO2_index_reading   AS value, idx.SO2_index_reading_date   AS source_date FROM stations
         )
-        PIVOT hourly
-        ON index_name
-        USING first(value)
-        GROUP BY measured_at
+        SELECT
+            timezone('UTC', timezone('Europe/Warsaw', source_date::TIMESTAMP)) AS measured_at,
+            station_code,
+            parameter,
+            value,
+            '{GIOS_INDEX_UNIT}' AS unit
+        FROM long
+        WHERE source_date IS NOT NULL
+        QUALIFY row_number() OVER (PARTITION BY station_code, parameter, source_date ORDER BY fetched_at DESC) = 1
         ORDER BY measured_at
     """)
     if logger.isEnabledFor(logging.DEBUG):
@@ -128,51 +121,51 @@ def transform_gios_index_live(s3_con: duckdb.DuckDBPyConnection) -> duckdb.DuckD
     return gios_index
 
 
-def save_gios_archive_to_parquet(s3_con: duckdb.DuckDBPyConnection) -> None:
-    gios = transform_gios_archive(s3_con=s3_con)
-    gios.write_parquet(GIOS_SILVER_ARCHIVE, compression="zstd")
-    logger.info("Saved GIOS archive partition to %s", GIOS_SILVER_ARCHIVE)
+def save_gios_archive_to_parquet(s3_con: duckdb.DuckDBPyConnection, root: str) -> None:
+    gios = transform_gios_archive(s3_con=s3_con, root=root)
+    write_parquet(gios, f"{root}/{GIOS_SILVER_ARCHIVE}")
+    logger.info("Saved GIOS archive partition to %s/%s", root, GIOS_SILVER_ARCHIVE)
 
 
-def save_gios_live_to_parquet(s3_con: duckdb.DuckDBPyConnection) -> None:
-    gios = transform_gios_live(s3_con=s3_con)
-    gios.write_parquet(GIOS_SILVER_LIVE, compression="zstd")
-    logger.info("Saved GIOS live partition to %s", GIOS_SILVER_LIVE)
+def save_gios_live_to_parquet(s3_con: duckdb.DuckDBPyConnection, root: str) -> None:
+    gios = transform_gios_live(s3_con=s3_con, root=root)
+    write_parquet(gios, f"{root}/{GIOS_SILVER_LIVE}")
+    logger.info("Saved GIOS live partition to %s/%s", root, GIOS_SILVER_LIVE)
 
 
-def save_gios_index_live_to_parquet(s3_con: duckdb.DuckDBPyConnection) -> None:
-    gios_index = transform_gios_index_live(s3_con=s3_con)
-    gios_index.write_parquet(GIOS_INDEX_SILVER_LIVE, compression="zstd")
-    logger.info("Saved GIOS air index live partition to %s", GIOS_INDEX_SILVER_LIVE)
+def save_gios_index_live_to_parquet(s3_con: duckdb.DuckDBPyConnection, root: str) -> None:
+    gios_index = transform_gios_index_live(s3_con=s3_con, root=root)
+    write_parquet(gios_index, f"{root}/{GIOS_INDEX_SILVER_LIVE}")
+    logger.info("Saved GIOS air index live partition to %s/%s", root, GIOS_INDEX_SILVER_LIVE)
 
 
-def read_gios_silver(s3_con: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyRelation:
+def read_gios_silver(s3_con: duckdb.DuckDBPyConnection, root: str) -> duckdb.DuckDBPyRelation:
     return s3_con.sql(f"""
         SELECT *
         FROM read_parquet(
-            '{GIOS_SILVER_ALL}',
+            '{root}/{GIOS_SILVER_ALL}',
             hive_partitioning = true,
             union_by_name     = true
         )
     """)
 
 
-def read_gios_index_silver(s3_con: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyRelation:
+def read_gios_index_silver(s3_con: duckdb.DuckDBPyConnection, root: str) -> duckdb.DuckDBPyRelation:
     return s3_con.sql(f"""
         SELECT *
         FROM read_parquet(
-            '{GIOS_INDEX_SILVER_ALL}',
+            '{root}/{GIOS_INDEX_SILVER_ALL}',
             hive_partitioning = true,
             union_by_name     = true
         )
     """)
 
 
-def read_gios_recent(s3_con: duckdb.DuckDBPyConnection, hours: int = 48) -> duckdb.DuckDBPyRelation:
+def read_gios_recent(s3_con: duckdb.DuckDBPyConnection, root: str, hours: int = 48) -> duckdb.DuckDBPyRelation:
     return s3_con.sql(f"""
         SELECT *
         FROM read_parquet(
-            '{GIOS_SILVER_ALL}',
+            '{root}/{GIOS_SILVER_ALL}',
             hive_partitioning = true,
             union_by_name     = true
         )
